@@ -1,0 +1,522 @@
+diff --git a/packs/PCSF00024/pack.toml b/packs/PCSF00024/pack.toml
+index d193b80..ae59655 100644
+--- a/packs/PCSF00024/pack.toml
++++ b/packs/PCSF00024/pack.toml
+@@ -19,3 +19,16 @@ status = "supported"
+ # frame_dt: 227 site(s), 1/30 (s per frame at 30 fps), in 87 function(s)
+ # aspect: 1 site(s), 960/544 (the Vita screen's aspect ratio), in 1 function(s)
+ # hints (5): 1/60 (the game may have a 60 fps path)
++
++[versions."1.00-e285a58b"]
++sha256 = "e285a58be6a8a098fcc86af1a27b9ca0c969c03c71743f88006f104c3f920d66"
++status = "supported"
++MODULES = "libc libgxm_es4 libgpu_es4 libfios3 libscemp4 libpvf libSceFt2"
++LOAD_MODULES = "sce_module/steroid.suprx"
++IHOOKS = ""
++HOOKS = ""
++MOD_HOOKS = ""
++MOD_IHOOKS = ""
++GAME_ADDRS = ""
++# ARM entry points reached through the bundled module's Thumb-to-ARM trampolines.
++FUNCTION_SEEDS = "0x8f000554:arm 0x8f00055c:arm 0x8f000564:arm 0x8f00056c:arm"
+diff --git a/recompiler/imports.py b/recompiler/imports.py
+index 7de8cba..be7edeb 100644
+--- a/recompiler/imports.py
++++ b/recompiler/imports.py
+@@ -9,16 +9,33 @@ import os, struct, sys
+ 
+ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+ 
++# Some FIOS imports use the SceFios3 library name with identifiers also
++# present in SceFios2. Only alias observed matching identifiers;
++# do not assume that unrelated imports or the entire library are compatible.
++FIOS3_SHARED_NIDS = (
++    0x057252F2, 0x132B6DE6, 0x1C488B32, 0x1F3CC428, 0x22E35018,
++    0x2904B539, 0x2AC79DFC, 0x34BC3713, 0x42C278E5, 0x6A51E688,
++    0x6E1252B8, 0x774C2C05, 0x789215C3, 0x84080161, 0xA75F3C4A,
++    0xA88EDCA8, 0xB09AFBDF, 0xB26DC24D, 0xB7E79CAD, 0xBF099E16,
++    0xBF699BD4, 0xC4822276, 0xC5C26581, 0xCF1FAA6F, 0xD55B8555,
++    0xDF3352FC, 0xE4EA92FA, 0xE663138E,
++)
++
+ 
+ def known_names():
+     """{(library, NID): name} from decrypt/nidmap.tsv (VitaSDK's NID database, flattened by dev/build_nidmap.py)"""
+     names = {}
+     path = os.path.join(ROOT, "decrypt", "nidmap.tsv")
+     if os.path.exists(path):
+-        for l in open(path):
+-            p = l.rstrip("\n").split("\t")
+-            if len(p) >= 3:
+-                names[(p[0], int(p[1], 16))] = p[2]
++        with open(path) as source:
++            for l in source:
++                p = l.rstrip("\n").split("\t")
++                if len(p) >= 3:
++                    names[(p[0], int(p[1], 16))] = p[2]
++    for nid in FIOS3_SHARED_NIDS:
++        name = names.get(("SceFios2", nid))
++        if name is not None:
++            names.setdefault(("SceFios3", nid), name)
+     return names
+ 
+ 
+diff --git a/recompiler/mkimage.py b/recompiler/mkimage.py
+index 11e98fe..21f41d8 100644
+--- a/recompiler/mkimage.py
++++ b/recompiler/mkimage.py
+@@ -83,6 +83,23 @@ def main():
+             if ex:
+                 write_exports(f, ex)
+                 print(f"EXPT {len(ex)} functions the program exports")
++        if len(sys.argv) == 4:
++            write_module_metadata(f, sys.argv[3])
++
++
++def write_module_metadata(f, elf):
++    """MINF: module name, source basename, and the file sizes and flags of up to four load segments."""
++    with open(elf, "rb") as source:
++        data = source.read()
++    entry, phoff = struct.unpack_from("<II", data, 0x18)
++    phent, phnum = struct.unpack_from("<HH", data, 0x2a)
++    headers = [struct.unpack_from("<8I", data, phoff + i * phent) for i in range(phnum)]
++    info = headers[entry >> 30][1] + (entry & 0x3FFFFFFF)
++    segments = [(header[4], header[6] & 7) for header in headers if header[0] == 1 and header[5]][:4]
++    basename = os.path.basename(elf).removesuffix(".elf").encode()[:63]
++    f.write(b"MINF" + data[info + 4:info + 32] + basename.ljust(64, b"\0"))
++    for size, flags in segments + [(0, 0)] * (4 - len(segments)):
++        f.write(struct.pack("<II", size, flags))
+ 
+ 
+ def write_exports(f, ex):
+diff --git a/runtime/build.py b/runtime/build.py
+index 3d95b62..4e6984b 100644
+--- a/runtime/build.py
++++ b/runtime/build.py
+@@ -218,8 +218,10 @@ def main(argv):
+         with open(f"{o}.in.{os.getpid()}", "w") as f: f.write(text + "\n")
+         os.replace(f"{o}.in.{os.getpid()}", o + ".in")
+     work = []
++    guest_objs = []
+     for s in srcs:
+         o = os.path.join(OBJ, os.path.splitext(os.path.basename(s))[0] + ".o")
++        guest_objs.append(o)
+         # RECOMP_GUEST_CODE: generated code, where rt.h declares the arena base const (see there; BUILD-03); in the
+         # stamp, so an object compiled without it is rebuilt
+         guest = ["-DRECOMP_GUEST_CODE"] if s in header else []
+@@ -253,13 +255,14 @@ def main(argv):
+             f.write("static const unsigned char prompts_png[] = {\n" + ",\n".join(",".join(map(str, data[i:i + 40])) for i in range(0, len(data), 40)) + "\n};\n")
+         os.replace(f"{PROMPTS_H}.{os.getpid()}", PROMPTS_H)
+     CXXFLAGS += ["-I", IMGUIOBJ]
++    imgui_objs = []
+     for s in imgui_srcs:
+         o = os.path.join(IMGUIOBJ, os.path.splitext(os.path.basename(s))[0] + ".o"); extra = []
+         if s.endswith("imgui_impl_sdlgpu3.cpp"):
+             # ANDROID-PERF-07: Dear ImGui's pipeline too is made by gfx_gpu.c's gfx_pipeline_create (third_party stays
+             # as released); its own object name, so an object cached from an earlier build isn't reused
+-            if os.path.isfile(o): os.remove(o)   # (every .o in this folder is linked)
+             o = o[:-2] + "_nativ.o"; extra = ["-DSDL_CreateGPUGraphicsPipeline=gfx_pipeline_create"]
++        imgui_objs.append(o)
+         if not os.path.isfile(o) or newer(s, o) or newer(os.path.join(RT, "ui", "overlay.h"), o) or (s.endswith("overlay.cpp") and newer(PROMPTS_H, o)) or stale_deps(o):
+             work.append(deps_job([CXX, "-c"] + CXXFLAGS + extra, s, o, CXX))
+     # spirv-cross (SPIRV-Cross's C API): only needed where SDL_GPU doesn't consume SPIR-V directly,
+@@ -364,7 +367,8 @@ def main(argv):
+     work.sort(key=lambda w: -os.path.getsize(w[1]))
+     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex: failed = [f for f in ex.map(compile_one, work) if f]
+     if failed: die("build: " + ", ".join(os.path.basename(f) for f in failed) + " did not compile")
+-    objs = sorted(glob.glob(os.path.join(glob.escape(OBJ), "*.o"))) + sorted(glob.glob(os.path.join(glob.escape(IMGUIOBJ), "*.o")))
++    # Cache directories can also hold objects from modules or source parts removed from this build.
++    objs = sorted(guest_objs) + sorted(imgui_objs)
+     # (Linux links libm/pthread explicitly; zlib: PSARC archives) -- objects only: the code generation flags a link
+     # needs (RECOMP_CFLAGS' -flto) and the libraries' link words
+     link = [CXX if ANDROID else CC] + CPUFLAGS + extra + ["-w"] + hobjs + lwords + objs + sdl_libs + CXXLIB + LIBS + ["-o", OUT]
+diff --git a/runtime/core/hle.h b/runtime/core/hle.h
+index e2af38d..5d37c96 100644
+--- a/runtime/core/hle.h
++++ b/runtime/core/hle.h
+@@ -26,6 +26,13 @@ uint32_t hle_var_addr(const char *name);
+ int libc_import_var(const char *name, uint32_t addr);
+ int cxx_import_var(const char *name, uint32_t addr);
+ uint32_t guest_alloc(uint32_t size, uint32_t align);
++typedef struct {
++	char name[28];
++	char path[256];
++	uint32_t start, stop;
++	struct { uint32_t addr, memsz, filesz, perms; } segments[4];
++} GuestModuleInfo;
++void guest_module_register(uint32_t id, const GuestModuleInfo *info);
+ uint32_t gpu_dev_to_cpu(uint32_t dev);   /* the CPU memory behind a GPU device address (gpu.c) */
+ uint32_t gpu_render_target_info(uint32_t handle, uint32_t *width, uint32_t *height);   /* samples per pixel x:16 y:16, 0 unknown (gpu.c) */
+ int guest_mem_ranges(uint32_t lo[], uint32_t hi[], int max);   /* image segments + heap in use */
+diff --git a/runtime/core/main.c b/runtime/core/main.c
+index f67fca1..4423c04 100644
+--- a/runtime/core/main.c
++++ b/runtime/core/main.c
+@@ -534,15 +534,22 @@ void recomp_unimplemented(Cpu *c, uint32_t addr) {
+ 
+ static uint32_t module_starts[16];
+ static int nmodule_starts;
++static uint32_t game_entry;
++#define MAIN_MODULE_ID 0x40030003u
+ /* an image file's segments into guest memory and its records registered. ondemand (modload.c): a game module loaded
+  * while the game runs -- errors are returned, not fatal, and its module_start / module_stop (0: none) and the range
+  * its segments cover go to the caller instead of the start-up list */
+-static int load_image_ex(const char *path, int ondemand, uint32_t *start, uint32_t *stop, uint32_t *lo, uint32_t *hi) {
++static int load_image_ex(const char *path, int ondemand, uint32_t *start, uint32_t *stop, uint32_t *lo, uint32_t *hi,
++                         uint32_t module_id, const char *guest_path) {
+ 	FILE *f = fopen(path, "rb");
+ 	if (!f) { perror(path); if (ondemand) return -1; exit(1); }
+ 	char magic[4]; uint32_t n;
+ 	if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "VRIM", 4) || fread(&n, 4, 1, f) != 1) { fprintf(stderr, "%s: not an image\n", path); if (ondemand) { fclose(f); return -1; } exit(1); }
+ 	uint32_t l = 0xffffffffu, h_ = 0;
++	GuestModuleInfo info = {0};
++	if (guest_path) snprintf(info.path, sizeof info.path, "%s", guest_path);
++	if (module_id == MAIN_MODULE_ID) info.start = game_entry;
++	int module_segments = 0;
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		uint32_t h[3];
+ 		if (fread(h, 4, 3, f) != 3) { fprintf(stderr, "%s: truncated\n", path); if (ondemand) { fclose(f); return -1; } exit(1); }
+@@ -555,6 +562,11 @@ static int load_image_ex(const char *path, int ondemand, uint32_t *start, uint32
+ 			seg_lo[nseg] = h[0]; seg_hi[nseg] = h[0] + h[1]; nseg++;
+ 		}
+ 		if (h[0] < 0xffe00000u) {   /* (the module's range: its segments, not its imported-variable slots up there) */
++			if (h[1] && module_segments < 4) {
++				info.segments[module_segments].addr = h[0];
++				info.segments[module_segments].memsz = h[1];
++				module_segments++;
++			}
+ 			if (h[0] < l) l = h[0];
+ 			if (h[0] + h[1] > h_) h_ = h[0] + h[1];
+ 		}
+@@ -592,11 +604,25 @@ static int load_image_ex(const char *path, int ondemand, uint32_t *start, uint32
+ 			if (fread(&process_param, 4, 1, f) != 1) break;
+ 		} else if (!memcmp(tag, "MSTA", 4)) {   /* a module's module_start */
+ 			uint32_t a; if (fread(&a, 4, 1, f) != 1) break;
++			info.start = a;
+ 			if (ondemand) { if (start) *start = a; }
+ 			else if (nmodule_starts < 16) module_starts[nmodule_starts++] = a;
+ 		} else if (!memcmp(tag, "MSTO", 4)) {   /* a module's module_stop (run by modload.c's unload) */
+ 			uint32_t a; if (fread(&a, 4, 1, f) != 1) break;
++			info.stop = a;
+ 			if (ondemand && stop) *stop = a;
++		} else if (!memcmp(tag, "MINF", 4)) {   /* ELF module name and segment properties (mkimage.py) */
++			char basename[64];
++			uint32_t parts[4][2];
++			if (fread(info.name, 1, sizeof info.name, f) != sizeof info.name ||
++			    fread(basename, 1, sizeof basename, f) != sizeof basename || fread(parts, sizeof parts, 1, f) != 1) break;
++			info.name[sizeof info.name - 1] = 0;
++			basename[sizeof basename - 1] = 0;
++			if (module_id == MAIN_MODULE_ID) snprintf(info.path, sizeof info.path, "app0:%s", basename);
++			for (int i = 0; i < module_segments; i++) {
++				info.segments[i].filesz = parts[i][0];
++				info.segments[i].perms = parts[i][1];
++			}
+ 		} else if (!memcmp(tag, "VARS", 4)) {   /* imported variables: (slot address, name) */
+ 			if (fread(&n, 4, 1, f) != 1) break;
+ 			for (uint32_t i = 0; i < n; i++) {
+@@ -609,12 +635,17 @@ static int load_image_ex(const char *path, int ondemand, uint32_t *start, uint32
+ 		} else break;
+ 	}
+ 	fclose(f);
++	guest_module_register(module_id, &info);
+ 	return 0;
+ }
+-static void load_image(const char *path) { load_image_ex(path, 0, 0, 0, 0, 0); }
++static void load_image(const char *path) {
++	static uint32_t id = MAIN_MODULE_ID;
++	load_image_ex(path, 0, 0, 0, 0, 0, id++, NULL);
++}
+ /* modload.c's side of the loader (MODLOAD-01) */
+-int image_load_module(const char *img, uint32_t *start, uint32_t *stop, uint32_t *lo, uint32_t *hi) {
+-	return load_image_ex(img, 1, start, stop, lo, hi);
++int image_load_module(const char *img, uint32_t *start, uint32_t *stop, uint32_t *lo, uint32_t *hi,
++                      uint32_t id, const char *guest_path) {
++	return load_image_ex(img, 1, start, stop, lo, hi, id, guest_path);
+ }
+ void image_drop_exports(uint32_t lo, uint32_t hi) {   /* an unloaded module's exports stop resolving (entries kept, address 0) */
+ 	pthread_mutex_lock(&exports_lock);
+@@ -766,7 +797,6 @@ static void *stall_dump(void *arg) {
+ }
+ 
+ /* the game's main thread: module_start on a fresh stack */
+-static uint32_t game_entry;
+ static void *game(void *arg) {
+ 	(void)arg;
+ 	recomp_runfast();   /* FPCR is per host thread */
+@@ -920,13 +950,13 @@ int main(int argc, char **argv) {
+ 	if (getenv("RECOMP_LOG_FROM")) log_from = strtoull(getenv("RECOMP_LOG_FROM"), 0, 0);   /* and every call from #n on */
+ 	recomp_mem = plat_reserve(1ull << 32);
+ 	if (!recomp_mem) { fprintf(stderr, "can't reserve the 4 GiB guest address space\n"); return 1; }
++	game_entry = strtoul(argv[2], 0, 16);
+ 	load_image(argv[1]);
+ 	if (getenv("RECOMP_MODULES")) {   /* "a.img,b.img": modules loaded with the program */
+ 		char list[4096]; snprintf(list, sizeof list, "%s", getenv("RECOMP_MODULES"));
+ 		for (char *p = strtok(list, ","); p; p = strtok(0, ",")) load_image(p);
+ 	}
+ 	{ extern void recomp_watch_fixed_arm(void); recomp_watch_fixed_arm(); }   /* RECOMP_WATCH_FIXED=<addr>,<len> (kernel.c) */
+-	game_entry = strtoul(argv[2], 0, 16);
+ 	if (!guest_lookup(game_entry & ~1u)) { fprintf(stderr, "%#x is not a recompiled function\n", game_entry); return 1; }
+ 	window_run(game, 0);   /* window.c: on its own thread with a window, or right here headless */
+ 	return 0;
+diff --git a/runtime/core/modload.c b/runtime/core/modload.c
+index ba697ab..76c0062 100644
+--- a/runtime/core/modload.c
++++ b/runtime/core/modload.c
+@@ -17,11 +17,13 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <ctype.h>
++#include <pthread.h>
+ #include "hle.h"
+ 
+ /* main.c's loader (a test supplies its own): an image's segments and exports in; its module_start / module_stop
+  * (0: none) and the address range it covers out; 0 on success */
+-int image_load_module(const char *img, uint32_t *start, uint32_t *stop, uint32_t *lo, uint32_t *hi);
++int image_load_module(const char *img, uint32_t *start, uint32_t *stop, uint32_t *lo, uint32_t *hi,
++                      uint32_t id, const char *guest_path);
+ void image_drop_exports(uint32_t lo, uint32_t hi);   /* exports inside [lo, hi) no longer resolve */
+ void imports_reset(void);                            /* the next call of every import resolves again */
+ 
+@@ -30,9 +32,89 @@ void imports_reset(void);                            /* the next call of every i
+ #define E_MODULEMGR_NOENT 0x8002D01Cu       /* SCE_KERNEL_ERROR_MODULEMGR_NOENT: not a loaded module id */
+ #define E_MODULEMGR_START_FAILED 0x8002D000u
+ #define PRELOADED_ID 0x40030001u            /* the id of a sce_module/ module MODULES loaded at start (stop/unload: 0) */
++#define MODULE_INFO_SIZE 0x1b8u
++#define SEGMENT_INFO_SIZE 0x18u
++#define E_ILLEGAL_ADDR 0x80020006u
++#define E_INVALID_ARGUMENT 0x80020005u
+ 
+ static struct { char path[128]; char img[512]; uint32_t start, stop, lo, hi; int loaded; } mods[MODLOAD_MAX];
+ static int nmods = -1;
++static struct { uint32_t id; GuestModuleInfo info; } loaded_modules[MODLOAD_MAX + 16];
++static size_t loaded_count;
++static pthread_mutex_t module_info_lock = PTHREAD_MUTEX_INITIALIZER;
++
++void guest_module_register(uint32_t id, const GuestModuleInfo *info) {
++	pthread_mutex_lock(&module_info_lock);
++	size_t i = 0;
++	while (i < loaded_count && loaded_modules[i].id != id) i++;
++	if (i < sizeof loaded_modules / sizeof loaded_modules[0]) {
++		loaded_modules[i].id = id;
++		loaded_modules[i].info = *info;
++		if (i == loaded_count) loaded_count++;
++	}
++	pthread_mutex_unlock(&module_info_lock);
++}
++
++static void module_unregister(uint32_t id) {
++	pthread_mutex_lock(&module_info_lock);
++	for (size_t i = 0; i < loaded_count; i++) {
++		if (loaded_modules[i].id != id) continue;
++		loaded_count--;
++		memmove(loaded_modules + i, loaded_modules + i + 1, (loaded_count - i) * sizeof loaded_modules[0]);
++		break;
++	}
++	pthread_mutex_unlock(&module_info_lock);
++}
++
++/* VitaSDK modulemgr.h: GetModuleList's count is the supplied capacity and returned count.
++ * 0xff requests all modules. The runtime only tracks user-mode modules. */
++static void h_get_module_list(Cpu *c) {
++	if (A0 != 0xff) { RET(E_INVALID_ARGUMENT); return; }
++	if (!A1 || !A2 || A2 > UINT32_MAX - 3) { RET(E_ILLEGAL_ADDR); return; }
++	uint32_t capacity = RD32(A2);
++	if (capacity && (uint64_t)A1 + 4ull * capacity > (1ull << 32)) { RET(E_ILLEGAL_ADDR); return; }
++	uint32_t count = 0;
++	pthread_mutex_lock(&module_info_lock);
++	/* Newest first, with the process's main executable at the end. */
++	for (size_t i = loaded_count; i > 0 && count < capacity; i--) {
++		WR32(A1 + 4 * count, loaded_modules[i - 1].id);
++		count++;
++	}
++	pthread_mutex_unlock(&module_info_lock);
++	WR32(A2, count);
++	RET(0);
++}
++
++/* The 32-bit guest's SceKernelModuleInfo and SceKernelSegmentInfo layouts. */
++static void h_get_module_info(Cpu *c) {
++	uint32_t out = A1;
++	if (!out || out > UINT32_MAX - (MODULE_INFO_SIZE - 1)) { RET(E_ILLEGAL_ADDR); return; }
++	pthread_mutex_lock(&module_info_lock);
++	for (size_t i = 0; i < loaded_count; i++) {
++		if (loaded_modules[i].id != A0) continue;
++		const GuestModuleInfo *info = &loaded_modules[i].info;
++		memset(G(out), 0, MODULE_INFO_SIZE);
++		WR32(out, MODULE_INFO_SIZE);
++		WR32(out + 4, A0);
++		memcpy(G(out + 0xc), info->name, sizeof info->name);
++		WR32(out + 0x2c, info->start);
++		WR32(out + 0x30, info->stop);
++		memcpy(G(out + 0x54), info->path, sizeof info->path);
++		for (int j = 0; j < 4 && info->segments[j].memsz; j++) {
++			uint32_t segment = out + 0x154 + j * SEGMENT_INFO_SIZE;
++			WR32(segment, SEGMENT_INFO_SIZE);
++			WR32(segment + 4, info->segments[j].perms);
++			WR32(segment + 8, info->segments[j].addr);
++			WR32(segment + 12, info->segments[j].memsz);
++			WR32(segment + 16, info->segments[j].filesz);
++		}
++		pthread_mutex_unlock(&module_info_lock);
++		RET(0);
++		return;
++	}
++	pthread_mutex_unlock(&module_info_lock);
++	RET(E_MODULEMGR_NOENT);
++}
+ 
+ /* "app0:bin/god.self", "app0:/bin/God.self", "bin/god.self" -> "bin/god.self" (lower case, forward slashes) */
+ static void norm(char *out, size_t n, const char *p) {
+@@ -90,7 +172,7 @@ static void h_load_start_module(Cpu *c) {
+ 		fprintf(stderr, "    modload: %s: no module image (pack LOAD_MODULES) -> %#x\n", raw, E_NOENT); RET(E_NOENT); return;
+ 	}
+ 	if (!mods[i].loaded) {
+-		if (image_load_module(mods[i].img, &mods[i].start, &mods[i].stop, &mods[i].lo, &mods[i].hi)) {
++		if (image_load_module(mods[i].img, &mods[i].start, &mods[i].stop, &mods[i].lo, &mods[i].hi, modid(i), raw)) {
+ 			fprintf(stderr, "    modload: %s: image %s unreadable\n", raw, mods[i].img); RET(E_MODULEMGR_START_FAILED); return;
+ 		}
+ 		mods[i].loaded = 1;
+@@ -105,13 +187,15 @@ static void h_load_start_module(Cpu *c) {
+ /* int sceKernelStopUnloadModule(SceUID modid, SceSize args, void *argp, int flags, SceKernelULMOption *opt, int *status) */
+ static void h_stop_unload_module(Cpu *c) {
+ 	table();
+-	int i = index_of(A0);
++	uint32_t id = A0;
++	int i = index_of(id);
+ 	uint32_t args = A1, argp = A2, status = STK(1);
+ 	if (A0 == PRELOADED_ID) { if (status) WR32(status, 0); RET(0); return; }
+ 	if (i < 0) { RET(E_MODULEMGR_NOENT); return; }
+ 	uint32_t r = mods[i].stop ? guest_call4(c, mods[i].stop, args, argp, 0, 0) : 0;
+ 	image_drop_exports(mods[i].lo, mods[i].hi);
+ 	mods[i].loaded = 0;
++	module_unregister(id);
+ 	imports_reset();
+ 	fprintf(stderr, "    modload: %s unloaded, module_stop -> %#x\n", mods[i].path, r);
+ 	if (status) WR32(status, r);
+@@ -120,5 +204,6 @@ static void h_stop_unload_module(Cpu *c) {
+ 
+ const HleEntry hle_modload[] = {
+ 	{"sceKernelLoadStartModule", h_load_start_module}, {"sceKernelStopUnloadModule", h_stop_unload_module},
++	{"sceKernelGetModuleList", h_get_module_list}, {"sceKernelGetModuleInfo", h_get_module_info},
+ 	{0, 0},
+ };
+diff --git a/runtime/tests/modload_test.c b/runtime/tests/modload_test.c
+index 8e0ee6c..29c8125 100644
+--- a/runtime/tests/modload_test.c
++++ b/runtime/tests/modload_test.c
+@@ -28,10 +28,16 @@ void recomp_watch_write(uint32_t a, uint32_t v, int width) { (void)a; (void)v; (
+ /* the loader main.c provides, faked: images "a.img" (start 0x88001001, stop 0x88001101) and "b.img" (start only) */
+ static int loads, drops, resets;
+ static uint32_t calls[8][3]; static int ncalls;
+-int image_load_module(const char *img, uint32_t *start, uint32_t *stop, uint32_t *lo, uint32_t *hi) {
++int image_load_module(const char *img, uint32_t *start, uint32_t *stop, uint32_t *lo, uint32_t *hi,
++                      uint32_t id, const char *guest_path) {
+ 	if (strstr(img, "a.img")) { *start = 0x88001001; *stop = 0x88001101; *lo = 0x88000000; *hi = 0x88010000; }
+ 	else if (strstr(img, "b.img")) { *start = 0x89001001; *stop = 0; *lo = 0x89000000; *hi = 0x89010000; }
+ 	else return -1;
++	GuestModuleInfo info = { .name = "fixture", .start = *start, .stop = *stop };
++	snprintf(info.path, sizeof info.path, "%s", guest_path);
++	info.segments[0].addr = *lo;
++	info.segments[0].memsz = *hi - *lo;
++	guest_module_register(id, &info);
+ 	loads++; return 0;
+ }
+ void image_drop_exports(uint32_t lo, uint32_t hi) { (void)lo; (void)hi; drops++; }
+@@ -55,6 +61,7 @@ static Cpu c;
+ #define SP 0x10000
+ #define STR 0x20000
+ #define STATUS 0x30000
++#define INFO 0x40000
+ static uint32_t call6(const char *name, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t opt, uint32_t status) {
+ 	HleFn f = find(name);
+ 	memset(&c, 0, sizeof c); c.r[13] = SP; c.r[0] = a0; c.r[1] = a1; c.r[2] = a2; c.r[3] = 0;
+@@ -70,22 +77,45 @@ static uint32_t load(const char *path, uint32_t args, uint32_t argp) {
+ int main(void) {
+ 	recomp_mem = calloc(1, 0x100000);
+ 	setenv("RECOMP_LOAD_MODULES", "bin/a.self=/x/a.img;modules_psvita/B.suprx=/x/b.img", 1);
++	const uint32_t executable_id = 0x40030003u;
++	GuestModuleInfo executable = { .name = "eboot" };
++	guest_module_register(executable_id, &executable);
+ 
+ 	uint32_t id = load("app0:bin/a.self", 4, 0x1234);
+ 	check("1. LoadStartModule(app0:bin/a.self) returns a module id (> 0)", id && !(id & 0x80000000u));
+ 	check("1. its image was loaded and the import cache cleared", loads == 1 && resets == 1);
+ 	check("1. module_start ran with (args, argp)", ncalls == 1 && calls[0][0] == 0x88001001 && calls[0][1] == 4 && calls[0][2] == 0x1234);
+ 	check("1. *status = module_start's result", *(uint32_t *)G(STATUS) == 0);
++	WR32(STATUS, 1);
++	check("module list returns the loaded ID and respects capacity",
++	      call6("sceKernelGetModuleList", 0xff, STR, STATUS, 0, 0) == 0 && RD32(STATUS) == 1 && RD32(STR) == id);
++	WR32(STATUS, 2);
++	check("the main executable is last in the full module list",
++	      call6("sceKernelGetModuleList", 0xff, STR, STATUS, 0, 0) == 0 && RD32(STATUS) == 2 &&
++	      RD32(STR) == id && RD32(STR + 4) == executable_id);
++	WR32(INFO + 0x1b8, 0xdeadbeef);
++	check("module info reports name, entry point and segment without overrunning buffer",
++	      call6("sceKernelGetModuleInfo", id, INFO, 0, 0, 0) == 0 && RD32(INFO) == 0x1b8 && RD32(INFO + 4) == id &&
++	      !strcmp((char *)G(INFO + 0xc), "fixture") && RD32(INFO + 0x2c) == 0x88001001 &&
++	      RD32(INFO + 0x15c) == 0x88000000 && RD32(INFO + 0x1b8) == 0xdeadbeef);
+ 
+ 	uint32_t r = call6("sceKernelStopUnloadModule", id, 0, 0, 0, STATUS);
+ 	check("2. StopUnloadModule -> 0, module_stop ran", r == 0 && ncalls == 2 && calls[1][0] == 0x88001101);
+ 	check("2. its exports dropped and the import cache cleared", drops == 1 && resets == 2);
+ 	check("2. unloading it again -> MODULEMGR_NOENT", call6("sceKernelStopUnloadModule", id, 0, 0, 0, 0) == 0x8002D01Cu);
++	WR32(STATUS, 1);
++	check("unloaded module disappears from list and info queries",
++	      call6("sceKernelGetModuleList", 0xff, STR, STATUS, 0, 0) == 0 && RD32(STATUS) == 1 && RD32(STR) == executable_id &&
++	      call6("sceKernelGetModuleInfo", id, INFO, 0, 0, 0) == 0x8002D01Cu);
+ 
+ 	uint32_t id2 = load("app0:/modules_psvita/b.suprx", 0, 0);   /* (path case and a leading slash do not matter) */
+ 	check("3. a second module loads (case-insensitive path), status 1", id2 && !(id2 & 0x80000000u) && *(uint32_t *)G(STATUS) == 1 && loads == 2);
+ 	uint32_t id3 = load("app0:bin/a.self", 0, 0);
+ 	check("3. reloading a: its image copied in again (fresh .data)", id3 == id && loads == 3 && resets == 4);
++	WR32(STATUS, 3);
++	check("reload moves the module to the front",
++	      call6("sceKernelGetModuleList", 0xff, STR, STATUS, 0, 0) == 0 && RD32(STATUS) == 3 &&
++	      RD32(STR) == id3 && RD32(STR + 4) == id2 && RD32(STR + 8) == executable_id);
+ 
+ 	check("4. a path with no module image -> an error (0x80010002)", load("app0:bin/missing.self", 0, 0) == 0x80010002u);
+ 	uint32_t pre = load("app0:sce_module/libfios2.suprx", 0, 0);
+diff --git a/recompiler/tests/fixture_fios_import_names.py b/recompiler/tests/fixture_fios_import_names.py
+new file mode 100644
+index 0000000..cc44e66
+--- /dev/null
++++ b/recompiler/tests/fixture_fios_import_names.py
+@@ -0,0 +1,38 @@
++#!/usr/bin/env python3
++"""FIOS import-name compatibility: shared identifiers resolve without game data."""
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
++from imports import FIOS3_SHARED_NIDS, known_names
++
++
++class FiosImportNames(unittest.TestCase):
++    def test_shared_identifiers(self):
++        names = known_names()
++        for nid, expected in (
++            (0x774C2C05, "sceFiosInitialize"),
++            (0x34BC3713, "sceFiosDHOpenSync"),
++            (0xB7E79CAD, "sceFiosDHReadSync"),
++        ):
++            with self.subTest(nid=hex(nid)):
++                self.assertEqual(names["SceFios2", nid], expected)
++                self.assertEqual(names["SceFios3", nid], expected)
++
++    def test_no_unverified_aliases(self):
++        names = known_names()
++        self.assertIn(("SceFios2", 0x0009910A), names)
++        self.assertNotIn(("SceFios3", 0x0009910A), names)
++        self.assertNotIn(("UnrelatedLibrary", 0xB7E79CAD), names)
++
++    def test_all_observed_identifiers(self):
++        names = known_names()
++        self.assertEqual(len(set(FIOS3_SHARED_NIDS)), 28)
++        for nid in FIOS3_SHARED_NIDS:
++            with self.subTest(nid=hex(nid)):
++                self.assertEqual(names["SceFios3", nid], names["SceFios2", nid])
++
++
++if __name__ == "__main__":
++    unittest.main()

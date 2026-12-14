@@ -1,59 +1,59 @@
-# gravity-native
 # Gravity Native
 
-**Exploring native Android ports of PlayStation Vita games through static recompilation and compatibility engineering.**
+An experimental Android ARM64 compatibility project for Gravity Rush on PlayStation Vita. The project uses static recompilation with [nativ-SP](https://github.com/Luufen/nativ-SP).
 
-## About
+## Current status
 
-Gravity Native is an experimental open-source software preservation project investigating the possibility of running individual PlayStation Vita games as standalone native Android applications.
+On December 14, 2026, the European release (`PCSF00024`, version 1.00, executable hash starting `e285a58b`) was built, sideloaded, and played on a Samsung Galaxy S24 FE (Exynos 2400e / Xclipse 940). **New Game starts, and Continue loaded the existing Episode 1 autosave and resumed gameplay.** This is an experimental milestone with one tested game build and device.
 
-Our initial target is **Gravity Rush (PCSF00024)**.
+| Area | Status |
+| --- | --- |
+| APK build, signing, and in-place ADB install | Verified on the test setup |
+| New Game and Continue from the existing autosave | Verified on the Galaxy S24 FE |
+| Rendering | Intermittent missing geometry or textures, bright streaks, and see-through surfaces reported |
+| Orientation | Portrait layout was observed during gameplay |
+| Full playthrough and other devices or regions | Untested |
 
-## Project Goals
+A diagnostic run recorded 109 draw calls skipped in one frame while the GPU pipelines were being built. A comparison APK with `RECOMP_GPU_ASYNC=0` was exported. The on-device comparison is pending, and the cause of the bright streaks is still open.
 
-- Investigate existing PlayStation Vita static recompilation projects.
-- Develop Android-specific compatibility infrastructure.
-- Explore native execution of recompilated Vita games.
-- Establish a reproducible development and testing environment.
-- Eventually support additional PlayStation Vita titles.
+## What changed
 
-## Initial Target
+- Use the game’s bundled `libfios3` for the tested executable. The firmware’s `libfios2` rejected its 88-byte initialization parameters.
+- Resolve the shared FIOS import identifiers by name and link only the objects selected for the current build. The linker previously included stale `libfios2` objects after the module switch.
+- Load the bundled `steroid.suprx` on demand and provide the loaded-module list and segment metadata it queries. Return newer modules first so the main executable is last in the list.
+- Seed four ARM transition entry points in the tested pack. The previous save-load run stopped at one of those entry points.
 
-**Game:** Gravity Rush  
-**Platform:** PlayStation Vita  
-**Target:** Android ARM64  
-**Initial test device:** Samsung Galaxy S24 FE
+## Source patch
 
-## Development Approach
+The [Android compatibility patch](patches/pcsf00024-android.patch) targets nativ-SP commit [`93bf3631a779ec239e2b83d6b92bc3b54a9053b6`](https://github.com/Luufen/nativ-SP/commit/93bf3631a779ec239e2b83d6b92bc3b54a9053b6). It was checked against a clean copy of that revision. The patch carries the upstream [GPL version 2 license text](patches/COPYING).
 
-We intend to build upon existing open-source technologies where appropriate while developing and maintaining our own Android-specific components.
+With `gravity-native` and `nativ-SP` checked out as sibling directories, start inside a clean checkout of `nativ-SP` at the pinned revision:
 
-## Project Status
+```sh
+git apply --check ../gravity-native/patches/pcsf00024-android.patch
+git apply ../gravity-native/patches/pcsf00024-android.patch
+```
 
-**Stage:** Research and feasibility investigation.
+## Build workflow
 
-No working Android port of Gravity Rush is currently claimed.
+The tested setup used macOS on Apple Silicon, Ubuntu 24.04 `linux/amd64` in Docker, Python 3.12, Android NDK r30, CMake, and ADB on the Mac. Use a configured nativ-SP Android toolchain and your own legally obtained game and firmware files. The examples assume the repository is mounted at `/workspace`, the toolchain is at `/opt/ativ-android`, and the imported title is in `/opt/ativ-android/library`.
 
-## Development Environment
+From `/workspace` in Ubuntu:
 
-- macOS on Apple Silicon
-- Google Antigravity
-- C++
-- Python
-- CMake
-- Android NDK
-- Git and GitHub
+```sh
+export ATIV_ANDROID_TOOLCHAIN=/opt/ativ-android
+export ATIV_DUMP=/opt/ativ-android/library
+python="$ATIV_ANDROID_TOOLCHAIN/venv/bin/python"
+"$python" pipeline/vitarecomp.py analyze PCSF00024 &&
+  "$python" pipeline/vitarecomp.py recompile PCSF00024 &&
+  "$python" pipeline/vitarecomp.py export-apk PCSF00024 \
+    /opt/ativ-android/GravityRush-arm64.apk --abi arm64 --data apart
+```
 
-## Project Principles
+Copy the resulting private APK and companion data archive to your own device for initial setup. For later builds signed with the same key, `adb install -r` updates the app in place. Keep a backup of any saves you want to keep.
 
-- Open-source collaboration
-- Reproducible builds
-- Technical transparency
-- Respect for software licenses
-- No redistribution of proprietary game data or firmware
+The patch includes checks for FIOS import naming and loaded-module lookup, ordering, and unload behavior. The FIOS, module loader, and image export fixtures passed locally.
 
-## Disclaimer
+## Project principles
 
-This is an independent preservation and research project. It is not affiliated with or endorsed by Sony Interactive Entertainment.
-
-Game files and firmware are not included in this repository.
+Open-source collaboration, reproducible builds, technical transparency, and respect for upstream licenses. This is an independent research and preservation project with no affiliation with Sony Interactive Entertainment. This repository contains documentation and source patches. Game files, firmware, saves, and built APKs stay with their owners.
